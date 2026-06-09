@@ -149,3 +149,46 @@ def test_stats(db: Path) -> None:
     assert s["page_count"] == 2
     assert s["domain"] == "stellaris.paradoxwikis.com"
     assert s["last_crawled_at"] == "2026-06-09 00:00:00"
+
+
+def _add_foreign_site(path: Path) -> None:
+    """Insert a second, non-canonical site with its own page directly into the DB."""
+    conn = sqlite3.connect(path)
+    conn.execute(
+        "INSERT INTO sites(root_url, domain, last_crawled_at) VALUES (?,?,?)",
+        ("https://other.example/Root", "other.example", "2020-01-01 00:00:00"),
+    )
+    sid = conn.execute(
+        "SELECT id FROM sites WHERE root_url=?", ("https://other.example/Root",)
+    ).fetchone()[0]
+    conn.execute(
+        "INSERT INTO pages(site_id, url, title, content, http_status) VALUES (?,?,?,?,200)",
+        (sid, "https://other.example/Dyson", "Megastructures", "Dyson leak content"),
+    )
+    conn.commit()
+    conn.close()
+
+
+def test_queries_are_scoped_to_canonical_site(db: Path) -> None:
+    """A foreign site's pages must never leak into any query result."""
+    _add_foreign_site(db)
+    store = ReadOnlyStore(db)
+
+    # stats counts only canonical pages, not the foreign one.
+    assert store.stats()["page_count"] == 2
+
+    # list_pages never returns the foreign URL.
+    urls = {r["url"] for r in store.list_pages()}
+    assert "https://other.example/Dyson" not in urls
+    assert all(u.startswith("https://stellaris.paradoxwikis.com/") for u in urls)
+
+    # search hits stay on the canonical domain even when content matches.
+    hits = store.search("Dyson")
+    assert all(h["url"].startswith("https://stellaris.paradoxwikis.com/") for h in hits)
+    assert "https://other.example/Dyson" not in {h["url"] for h in hits}
+
+    # get_page by foreign URL is not found; ambiguous title resolves to canonical only.
+    assert store.get_page("https://other.example/Dyson")["match"] == "none"
+    res = store.get_page("Megastructures")
+    assert res["match"] == "url" or res["match"] == "title"
+    assert res["url"] == "https://stellaris.paradoxwikis.com/Megastructures"

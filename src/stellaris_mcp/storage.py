@@ -114,18 +114,23 @@ class ReadOnlyStore:
                    bm25(pages_fts) AS score
               FROM pages_fts
               JOIN pages p ON p.id = pages_fts.rowid
+              JOIN sites s ON s.id = p.site_id
              WHERE pages_fts MATCH ?
+               AND s.root_url = ?
              ORDER BY bm25(pages_fts)
              LIMIT ?
         """
         with self._connect() as conn:
-            return [dict(r) for r in conn.execute(sql, (phrase, limit)).fetchall()]
+            rows = conn.execute(sql, (phrase, CANONICAL_ROOT, limit)).fetchall()
+            return [dict(r) for r in rows]
 
     def get_page(self, title_or_url: str) -> dict:
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT url, title, content FROM pages WHERE url = ?",
-                (title_or_url,),
+                "SELECT p.url, p.title, p.content FROM pages p "
+                "JOIN sites s ON s.id = p.site_id "
+                "WHERE p.url = ? AND s.root_url = ?",
+                (title_or_url, CANONICAL_ROOT),
             ).fetchone()
             if row is not None:
                 return {
@@ -135,8 +140,10 @@ class ReadOnlyStore:
                     "content": row["content"],
                 }
             rows = conn.execute(
-                "SELECT url, title, content FROM pages WHERE title = ?",
-                (title_or_url,),
+                "SELECT p.url, p.title, p.content FROM pages p "
+                "JOIN sites s ON s.id = p.site_id "
+                "WHERE p.title = ? AND s.root_url = ?",
+                (title_or_url, CANONICAL_ROOT),
             ).fetchall()
         if len(rows) == 1:
             r = rows[0]
@@ -153,13 +160,24 @@ class ReadOnlyStore:
     def list_pages(self, limit: int = 50, offset: int = 0) -> list[dict]:
         _validate_limit(limit)
         _validate_offset(offset)
-        sql = "SELECT url, title FROM pages ORDER BY title LIMIT ? OFFSET ?"
+        sql = (
+            "SELECT p.url, p.title FROM pages p "
+            "JOIN sites s ON s.id = p.site_id "
+            "WHERE s.root_url = ? "
+            "ORDER BY p.title LIMIT ? OFFSET ?"
+        )
         with self._connect() as conn:
-            return [dict(r) for r in conn.execute(sql, (limit, offset)).fetchall()]
+            rows = conn.execute(sql, (CANONICAL_ROOT, limit, offset)).fetchall()
+            return [dict(r) for r in rows]
 
     def stats(self) -> dict:
         with self._connect() as conn:
-            page_count = conn.execute("SELECT COUNT(*) FROM pages").fetchone()[0]
+            page_count = conn.execute(
+                "SELECT COUNT(*) FROM pages p "
+                "JOIN sites s ON s.id = p.site_id "
+                "WHERE s.root_url = ?",
+                (CANONICAL_ROOT,),
+            ).fetchone()[0]
             site = conn.execute(
                 "SELECT domain, last_crawled_at FROM sites WHERE root_url = ?",
                 (CANONICAL_ROOT,),
