@@ -118,3 +118,32 @@ class ReadOnlyStore:
         """
         with self._connect() as conn:
             return [dict(r) for r in conn.execute(sql, (phrase, limit)).fetchall()]
+
+    def get_page(self, title_or_url: str) -> dict:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT url, title, content FROM pages WHERE url = ?",
+                (title_or_url,),
+            ).fetchone()
+            if row is not None:
+                return {
+                    "match": "url",
+                    "url": row["url"],
+                    "title": row["title"],
+                    "content": row["content"],
+                }
+            rows = conn.execute(
+                "SELECT url, title, content FROM pages WHERE title = ?",
+                (title_or_url,),
+            ).fetchall()
+        if len(rows) == 1:
+            r = rows[0]
+            return {
+                "match": "title",
+                "url": r["url"],
+                "title": r["title"],
+                "content": r["content"],
+            }
+        if len(rows) > 1:
+            return {"match": "ambiguous", "candidates": [r["url"] for r in rows]}
+        return {"match": "none"}

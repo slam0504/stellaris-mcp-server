@@ -70,3 +70,49 @@ def test_connection_is_read_only(db: Path) -> None:
     with store._connect() as conn:  # noqa: SLF001 - test inspects read-only guarantee
         with pytest.raises(sqlite3.OperationalError):
             conn.execute("INSERT INTO pages(site_id,url) VALUES (1,'x')")
+
+
+@pytest.fixture()
+def db_dupe(tmp_path: Path) -> Path:
+    path = tmp_path / "dupe.db"
+    _make_db(
+        path,
+        [
+            ("https://stellaris.paradoxwikis.com/Ascension", "Ascension",
+             "unique page about ascension"),
+            ("https://stellaris.paradoxwikis.com/Mod", "Patch", "patch one"),
+            ("https://stellaris.paradoxwikis.com/Mod2", "Patch", "patch two"),
+        ],
+    )
+    return path
+
+
+def test_get_page_by_exact_url(db_dupe: Path) -> None:
+    store = ReadOnlyStore(db_dupe)
+    res = store.get_page("https://stellaris.paradoxwikis.com/Ascension")
+    assert res["match"] == "url"
+    assert "ascension" in res["content"]
+
+
+def test_get_page_by_unique_title(db_dupe: Path) -> None:
+    store = ReadOnlyStore(db_dupe)
+    res = store.get_page("Ascension")
+    assert res["match"] == "title"
+    assert "ascension" in res["content"]
+
+
+def test_get_page_ambiguous_title_returns_candidates(db_dupe: Path) -> None:
+    store = ReadOnlyStore(db_dupe)
+    res = store.get_page("Patch")
+    assert res["match"] == "ambiguous"
+    assert set(res["candidates"]) == {
+        "https://stellaris.paradoxwikis.com/Mod",
+        "https://stellaris.paradoxwikis.com/Mod2",
+    }
+    assert "content" not in res
+
+
+def test_get_page_not_found(db_dupe: Path) -> None:
+    store = ReadOnlyStore(db_dupe)
+    res = store.get_page("Nonexistent")
+    assert res["match"] == "none"
