@@ -1,0 +1,72 @@
+from __future__ import annotations
+
+import sqlite3
+from pathlib import Path
+
+import pytest
+
+from stellaris_mcp.config import CANONICAL_ROOT, DOMAIN
+from stellaris_mcp.storage import SCHEMA, ReadOnlyStore
+
+
+def _make_db(path: Path, pages: list[tuple[str, str, str]]) -> None:
+    """pages: list of (url, title, content)."""
+    conn = sqlite3.connect(path)
+    conn.executescript(SCHEMA)
+    conn.execute(
+        "INSERT INTO sites(root_url, domain, last_crawled_at) VALUES (?,?,?)",
+        (CANONICAL_ROOT, DOMAIN, "2026-06-09 00:00:00"),
+    )
+    site_id = conn.execute(
+        "SELECT id FROM sites WHERE root_url=?", (CANONICAL_ROOT,)
+    ).fetchone()[0]
+    for url, title, content in pages:
+        conn.execute(
+            "INSERT INTO pages(site_id, url, title, content, http_status) "
+            "VALUES (?,?,?,?,200)",
+            (site_id, url, title, content),
+        )
+    conn.commit()
+    conn.close()
+
+
+@pytest.fixture()
+def db(tmp_path: Path) -> Path:
+    path = tmp_path / "stellaris.db"
+    _make_db(
+        path,
+        [
+            ("https://stellaris.paradoxwikis.com/Megastructures", "Megastructures",
+             "Dyson Sphere and ring world content"),
+            ("https://stellaris.paradoxwikis.com/Traditions", "Traditions",
+             "tradition trees and unity"),
+        ],
+    )
+    return path
+
+
+def test_missing_db_fails_fast(tmp_path: Path) -> None:
+    with pytest.raises(Exception):
+        ReadOnlyStore(tmp_path / "nope.db")
+
+
+def test_search_returns_hits(db: Path) -> None:
+    store = ReadOnlyStore(db)
+    hits = store.search("Dyson")
+    assert len(hits) == 1
+    assert hits[0]["title"] == "Megastructures"
+    assert "url" in hits[0] and "snippet" in hits[0] and "score" in hits[0]
+
+
+def test_search_rejects_bad_limit(db: Path) -> None:
+    store = ReadOnlyStore(db)
+    for bad in (0, -1, 51, 1.5):
+        with pytest.raises(ValueError):
+            store.search("Dyson", limit=bad)  # type: ignore[arg-type]
+
+
+def test_connection_is_read_only(db: Path) -> None:
+    store = ReadOnlyStore(db)
+    with store._connect() as conn:  # noqa: SLF001 - test inspects read-only guarantee
+        with pytest.raises(sqlite3.OperationalError):
+            conn.execute("INSERT INTO pages(site_id,url) VALUES (1,'x')")
