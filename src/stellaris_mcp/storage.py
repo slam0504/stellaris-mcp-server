@@ -147,3 +147,22 @@ class ReadOnlyStore:
         if len(rows) > 1:
             return {"match": "ambiguous", "candidates": [r["url"] for r in rows]}
         return {"match": "none"}
+
+    def list_pages(self, limit: int = 50, offset: int = 0) -> list[dict]:
+        _validate_limit(limit)
+        _validate_offset(offset)
+        sql = "SELECT url, title FROM pages ORDER BY title LIMIT ? OFFSET ?"
+        with self._connect() as conn:
+            return [dict(r) for r in conn.execute(sql, (limit, offset)).fetchall()]
+
+    def stats(self) -> dict:
+        with self._connect() as conn:
+            page_count = conn.execute("SELECT COUNT(*) FROM pages").fetchone()[0]
+            site = conn.execute(
+                "SELECT domain, last_crawled_at FROM sites LIMIT 1"
+            ).fetchone()
+        return {
+            "page_count": int(page_count),
+            "domain": site["domain"] if site else None,
+            "last_crawled_at": site["last_crawled_at"] if site else None,
+        }

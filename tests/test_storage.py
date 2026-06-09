@@ -116,3 +116,36 @@ def test_get_page_not_found(db_dupe: Path) -> None:
     store = ReadOnlyStore(db_dupe)
     res = store.get_page("Nonexistent")
     assert res["match"] == "none"
+
+
+def test_list_pages_orders_by_title(db: Path) -> None:
+    store = ReadOnlyStore(db)
+    rows = store.list_pages()
+    titles = [r["title"] for r in rows]
+    assert titles == sorted(titles)
+    assert all("url" in r and "title" in r for r in rows)
+
+
+def test_list_pages_offset(db: Path) -> None:
+    store = ReadOnlyStore(db)
+    first = store.list_pages(limit=1, offset=0)
+    second = store.list_pages(limit=1, offset=1)
+    assert first[0]["url"] != second[0]["url"]
+
+
+def test_list_pages_rejects_bad_args(db: Path) -> None:
+    store = ReadOnlyStore(db)
+    with pytest.raises(ValueError):
+        store.list_pages(limit=0)
+    with pytest.raises(ValueError):
+        store.list_pages(limit=51)
+    with pytest.raises(ValueError):
+        store.list_pages(offset=-1)
+
+
+def test_stats(db: Path) -> None:
+    store = ReadOnlyStore(db)
+    s = store.stats()
+    assert s["page_count"] == 2
+    assert s["domain"] == "stellaris.paradoxwikis.com"
+    assert s["last_crawled_at"] == "2026-06-09 00:00:00"
