@@ -47,7 +47,11 @@ Stellaris 官方 wiki 的遊戲資料（科技、艦船、傳統等）散落在�
 **修正**：改用 `httpx.AsyncClient` 的 async request event hook，在**每個真正送出的 request（含自動 redirect）送出前**節流，而非包在 `client.get()` 外層。
 - 機制：`event_hooks={"request": [throttle]}`。`throttle` 為 async 函式，內部用 `asyncio.Lock` + monotonic clock 維護 `_next_allowed_start`；在 hook 內計算 `wait = max(0, _next_allowed_start - now)`、`await asyncio.sleep(wait)`、設 `_next_allowed_start = monotonic() + delay`。因為節流發生在 request 真正送出的當下（hook 內），消除了「釋放 lock 後才送出」的時間漂移，且 redirect 產生的 request 也會觸發 hook → 自然涵蓋。
 - 範圍：robots.txt、sitemap、頁面、redirect、任何 retry，全部走同一個 client → 全部經過同一個 hook。
-- 動態 delay：limiter 初始 delay = `config.delay_seconds`；robots.txt 回來解析後，把 limiter delay 動態更新為 `effective_delay`（`max(config.delay_seconds, robots crawl_delay)` = 15）。robots request 自身的開始時間由 hook 記錄並保留，後續 sitemap 從該時間起算間隔。
+- 動態 delay：limiter 初始 delay = `config.delay_seconds`；robots.txt 回來解析後，把 limiter delay 動態更新為 `effective_delay`（`max(config.delay_seconds, robots crawl_delay)` = 15）。更新 delay 時**必須在同一把 lock 內重算 `_next_allowed_start`**，否則 robots request 當時已用舊值（如 0.3s）設定了 `_next_allowed_start`，sitemap 仍會在 0.3s 送出：
+  ```
+  _next_allowed_start = max(_next_allowed_start, _last_request_start + new_delay)
+  ```
+  （`_last_request_start` 為最近一次請求的開始時間，hook 內一併維護。）
 - 因為 `crawl_site` 一次只處理單一網域，limiter 一個 instance 即為 per-domain，無需全域 registry。
 - 移除原本 handle() 末端的單點 sleep（改由 hook 統一負責）。
 
@@ -55,7 +59,7 @@ Stellaris 官方 wiki 的遊戲資料（科技、艦船、傳統等）散落在�
 
 ## 5. 爬取設定（50 頁驗證）
 
-- 用**隔離的來源 DB**：設 `WEB_SEARCH_MCP_DB` 指向 `./data/_crawl_source.db`，避免現有 203 頁污染。
+- 用**隔離的來源 DB**：設 `WEB_SEARCH_MCP_DB` 指向本專案 DB 的 **resolved 絕對路徑**（`Path("data/_crawl_source.db").resolve()`）。不可用相對路徑 `./data/...`：web-search MCP process 的工作目錄不是本專案，相對路徑會解析到第二個 repo。
 - **每次 crawl 前刪除並重建 `data/_crawl_source.db`**：web-search 本身是累積 upsert，若沿用舊檔，第二次爬到另一批頁面時 import 看到的是聯集，§6 的「快照同步」名稱不成立。刪除重建後，來源 DB 只含本次 crawl 的頁面，快照語意才成立。
 - **canonical root**：`crawl_site(url="https://stellaris.paradoxwikis.com/Stellaris_Wiki", max_pages=50, delay_seconds=15, concurrency=1, respect_robots=True)`。固定 root 讓 import 能以 root_url 精確選取 site 列（見 §6）。
 - 耗時：50 × 15s ≈ 12.5 分鐘，**僅為下限估算**（不含實際網路延遲、sitemap/skip 請求），非保證值。
@@ -75,7 +79,7 @@ Stellaris 官方 wiki 的遊戲資料（科技、艦船、傳統等）散落在�
   1. 用 `urllib.parse.urlparse` 解析 URL。
   2. 取出條目名稱：若 path 為 `/index.php` 形式，取 query 中 `title` 的值；否則取 path 去掉前綴 `/` 後的第一段。
   3. 對該名稱做 `urllib.parse.unquote`（percent-decode），再取 `:` 之前的前綴做大小寫不敏感比對。
-  4. 前綴落在**封閉清單**即排除（無「等」）：`Special`、`Talk`、`User`、`User_talk`、`Project`、`Project_talk`、`File`、`File_talk`、`MediaWiki`、`MediaWiki_talk`、`Template`、`Template_talk`、`Help`、`Help_talk`、`Category`、`Category_talk`、`Module`、`Module_talk`、`Property`、`Property_talk`。
+  4. 前綴落在**封閉清單**即排除（無「等」）：`Special`、`Talk`、`User`、`User_talk`、`Project`、`Project_talk`、`File`、`File_talk`、`MediaWiki`、`MediaWiki_talk`、`Template`、`Template_talk`、`Help`、`Help_talk`、`Category`、`Category_talk`、`Module`、`Module_talk`、`Property`、`Property_talk`、`Stellaris_Wiki`、`Stellaris_Wiki_talk`。後兩者為本 wiki 的 project namespace alias（來源實際存在 `Stellaris_Wiki:Style`、`Stellaris_Wiki:Work_needed`）。
 - query 參數排除：解析後的 query key（精確比對，不做 contains）若含 `action`、`oldid`、`diff` 任一即排除。
 - **不以 title 去重**；URL（normalize 後）為唯一識別。
 
@@ -145,7 +149,7 @@ stellaris-mcp-server/
 - site 選取：來源無 canonical root_url 列、或出現多列時 import 直接失敗。
 - 連跑兩次 import，`data/stellaris.db` row count 不變（冪等）。
 - 快照同步：在目標 DB 塞一個來源已不存在的 URL，重跑後該列被刪除（`deleted_count` ≥ 1）。
-- 過濾精確度：`/index.php?title=Special:...`、percent-encoded（如 `Special%3A`）、大小寫變體（`special:`）、帶 `action=`/`oldid=`/`diff=` 的 URL 均被排除；無正文頁被排除。
+- 過濾精確度：`/index.php?title=Special:...`、percent-encoded（如 `Special%3A`）、大小寫變體（`special:`）、project namespace alias（`Stellaris_Wiki:Style`）、帶 `action=`/`oldid=`/`diff=` 的 URL 均被排除；無正文頁被排除。
 - 回報數字：`source_count = imported_count + filtered_count`（同一集合），且空正文數由查詢計算、不硬編。
 
 **MCP server**
