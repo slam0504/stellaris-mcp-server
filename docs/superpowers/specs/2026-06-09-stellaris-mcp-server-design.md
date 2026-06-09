@@ -44,22 +44,24 @@ Stellaris 官方 wiki 的遊戲資料（科技、艦船、傳統等）散落在�
 - `httpx.AsyncClient(follow_redirects=True)` 會在單次 `client.get()` 內自動送出 redirect request，**不會**再次經過手動 limiter（Stellaris `/sitemap.xml` 目前回 301）。
 - 「在 lock 內更新時間、釋放 lock 後才 `client.get()`」之間有排程延遲，實際送出時間可能不足 delay 秒。
 
-**修正**：改用 `httpx.AsyncClient` 的 async request event hook，在**每個真正送出的 request（含自動 redirect）送出前**節流，而非包在 `client.get()` 外層。
-- 機制：`event_hooks={"request": [throttle]}`。`throttle` 為 async 函式，內部用 `asyncio.Lock` + monotonic clock 維護 `_next_allowed_start`；在 hook 內計算 `wait = max(0, _next_allowed_start - now)`、`await asyncio.sleep(wait)`、設 `_next_allowed_start = monotonic() + delay`。因為節流發生在 request 真正送出的當下（hook 內），消除了「釋放 lock 後才送出」的時間漂移，且 redirect 產生的 request 也會觸發 hook → 自然涵蓋。
-- 範圍：robots.txt、sitemap、頁面、redirect、任何 retry，全部走同一個 client → 全部經過同一個 hook。
-- 動態 delay：limiter 初始 delay = `config.delay_seconds`；robots.txt 回來解析後，把 limiter delay 動態更新為 `effective_delay`（`max(config.delay_seconds, robots crawl_delay)` = 15）。更新 delay 時**必須在同一把 lock 內重算 `_next_allowed_start`**，否則 robots request 當時已用舊值（如 0.3s）設定了 `_next_allowed_start`，sitemap 仍會在 0.3s 送出：
+**為什麼不用 request event hook**：httpx 0.28.1 的執行順序是先跑 request hook、hook 返回後才呼叫 transport。若在 hook 內節流並釋放 lock，hook 返回到 transport 真正送出之間仍有事件迴圈重排空間，無法嚴格保證「實際網路請求」的開始時間差。
+
+**修正：rate-limited transport**。包一層自訂 `httpx.AsyncBaseTransport`（內含一個真正的 `httpx.AsyncHTTPTransport`），在其 `handle_async_request` 內節流，使「節流等待」與「實際送出」落在同一個呼叫路徑、無中間重排：
+- 機制：`asyncio.Lock` + monotonic clock，維護 `_next_allowed_start` 與 `_last_request_start`。`handle_async_request` 取得 lock 後計算 `wait = max(0, _next_allowed_start - now)`、`await asyncio.sleep(wait)`、設 `_last_request_start = monotonic()`、`_next_allowed_start = _last_request_start + delay`，**在 lock 內**接著 `await inner.handle_async_request(request)` 再釋放 lock。持有 lock 涵蓋底層送出，杜絕併發請求超車，得到實際送出時間差 ≥ delay 的嚴格保證。
+- 序列化取捨：持鎖涵蓋送出會使請求實質序列化。此處可接受——禮貌爬蟲以 15s delay 為主，delay 遠大於回應時間，且本案用 `concurrency=1`，序列化無額外成本。
+- 範圍：robots.txt、sitemap、頁面、自動 redirect、任何 retry 都走同一個 client → 同一個 transport → 同一把 lock，全部涵蓋（redirect 由 httpx 重新進入 transport，因此也被節流）。
+- 動態 delay：transport 初始 delay = `config.delay_seconds`；robots.txt 回來解析後，把 transport delay 更新為 `effective_delay`（`max(config.delay_seconds, robots crawl_delay)` = 15）。更新時**在同一把 lock 內重算**，否則 robots request 已用舊值（如 0.3s）設定了 `_next_allowed_start`，sitemap 仍會在 0.3s 送出：
   ```
   _next_allowed_start = max(_next_allowed_start, _last_request_start + new_delay)
   ```
-  （`_last_request_start` 為最近一次請求的開始時間，hook 內一併維護。）
-- 因為 `crawl_site` 一次只處理單一網域，limiter 一個 instance 即為 per-domain，無需全域 registry。
-- 移除原本 handle() 末端的單點 sleep（改由 hook 統一負責）。
+- 因為 `crawl_site` 一次只處理單一網域，transport 一個 instance 即為 per-domain，無需全域 registry。
+- 移除原本 handle() 末端的單點 sleep（改由 transport 統一負責）。
 
-**web-search 端驗證**：mock transport 記錄每個實際送出 request 的 monotonic 時間戳，斷言任兩個相鄰請求開始時間差 ≥ delay，並涵蓋：(a) redirect（301 自動轉址）、(b) `concurrency > 1`、(c) error / non-HTML 回應、(d) robots → sitemap → page 的完整序列。
+**web-search 端驗證**：以可注入的 inner transport（mock）記錄每個實際進入 `handle_async_request` 的 monotonic 時間戳，斷言任兩個相鄰請求開始時間差 ≥ delay，並涵蓋：(a) redirect（301 自動轉址重新進入 transport）、(b) `concurrency > 1`（仍序列化、不超車）、(c) error / non-HTML 回應、(d) robots → sitemap → page 的完整序列。
 
 ## 5. 爬取設定（50 頁驗證）
 
-- 用**隔離的來源 DB**：設 `WEB_SEARCH_MCP_DB` 指向本專案 DB 的 **resolved 絕對路徑**（`Path("data/_crawl_source.db").resolve()`）。不可用相對路徑 `./data/...`：web-search MCP process 的工作目錄不是本專案，相對路徑會解析到第二個 repo。
+- 用**隔離的來源 DB**：設 `WEB_SEARCH_MCP_DB` 指向本專案 DB 的絕對路徑，且該絕對路徑**從 script 自身位置推導、與當前工作目錄脫鉤**：`Path(__file__).resolve().parents[1] / "data" / "_crawl_source.db"`（script 在 `scripts/`，`parents[1]` 即 repo root）。不可用 `Path("data/...").resolve()`——它仍依當前 CWD，web-search MCP process 或呼叫端的 CWD 不一定是本專案，會解析到別處。
 - **每次 crawl 前刪除並重建 `data/_crawl_source.db`**：web-search 本身是累積 upsert，若沿用舊檔，第二次爬到另一批頁面時 import 看到的是聯集，§6 的「快照同步」名稱不成立。刪除重建後，來源 DB 只含本次 crawl 的頁面，快照語意才成立。
 - **canonical root**：`crawl_site(url="https://stellaris.paradoxwikis.com/Stellaris_Wiki", max_pages=50, delay_seconds=15, concurrency=1, respect_robots=True)`。固定 root 讓 import 能以 root_url 精確選取 site 列（見 §6）。
 - 耗時：50 × 15s ≈ 12.5 分鐘，**僅為下限估算**（不含實際網路延遲、sitemap/skip 請求），非保證值。
