@@ -142,7 +142,7 @@ stellaris-mcp-server/
 
 ## 10. 驗證策略
 
-**web-search 節流（cross-repo，event hook）**
+**web-search 節流（cross-repo，rate-limited transport）**
 - mock transport 記錄每個實際送出 request 的 monotonic 時間戳，斷言相鄰請求開始時間差 ≥ delay，涵蓋：(a) 301 redirect（redirect request 也被節流）、(b) `concurrency > 1`、(c) error / non-HTML 回應、(d) robots → sitemap → page 完整序列。
 - 動態 delay：robots 回 `Crawl-delay: 15` 後，sitemap 與後續頁面間隔 ≥ 15s；robots 自身開始時間被保留。
 
