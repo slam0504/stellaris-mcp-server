@@ -5,6 +5,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
 
+from stellaris_mcp.config import CANONICAL_ROOT
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS sites (
     id              INTEGER PRIMARY KEY,
@@ -159,7 +161,8 @@ class ReadOnlyStore:
         with self._connect() as conn:
             page_count = conn.execute("SELECT COUNT(*) FROM pages").fetchone()[0]
             site = conn.execute(
-                "SELECT domain, last_crawled_at FROM sites LIMIT 1"
+                "SELECT domain, last_crawled_at FROM sites WHERE root_url = ?",
+                (CANONICAL_ROOT,),
             ).fetchone()
         return {
             "page_count": int(page_count),
