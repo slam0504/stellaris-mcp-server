@@ -219,3 +219,7 @@ __marimo__/
 
 # Stellaris MCP local query DB
 data/*.db
+
+# Tool artifacts
+.serena/
+.playwright-mcp/
