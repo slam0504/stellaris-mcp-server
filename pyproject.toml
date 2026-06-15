@@ -6,7 +6,7 @@ readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }
 authors = [{ name = "eason_tseng" }]
-dependencies = ["mcp>=1.2.0"]
+dependencies = ["mcp>=1.2.0", "beautifulsoup4>=4.12", "lxml>=5.0"]
 
 [project.scripts]
 stellaris-mcp = "stellaris_mcp.server:main"
