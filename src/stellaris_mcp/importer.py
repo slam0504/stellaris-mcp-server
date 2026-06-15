@@ -1,13 +1,18 @@
 from __future__ import annotations
 
 import enum
+import gzip
+import json
 import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
+from bs4 import BeautifulSoup
+
 from stellaris_mcp.config import CANONICAL_ROOT, DOMAIN
 from stellaris_mcp.storage import SCHEMA
+
 
 @dataclass(frozen=True)
 class Thresholds:
@@ -79,6 +84,8 @@ EXCLUDED_NAMESPACES = frozenset(
 )
 EXCLUDED_QUERY_KEYS = frozenset({"action", "oldid", "diff"})
 
+_DATA_TABLE_CLASSES = frozenset({"wikitable", "mildtable"})
+
 
 def page_namespace(url: str) -> str | None:
     """Return the lowercased MediaWiki namespace of a page URL, or None.
@@ -105,10 +112,14 @@ def _has_excluded_query(url: str) -> bool:
     return bool(keys & EXCLUDED_QUERY_KEYS)
 
 
-def is_qualifying(url: str, content: str | None, http_status: int | None) -> bool:
+def is_qualifying(url: str, http_status: int | None) -> bool:
+    """Return True if this page should be imported.
+
+    Filters on http_status, namespace, and excluded query keys only.
+    Empty content is no longer a disqualifier here — that becomes a per-page
+    extraction concern handled in import_snapshot.
+    """
     if http_status != 200:
-        return False
-    if content is None or not content.strip():
         return False
     if page_namespace(url) in EXCLUDED_NAMESPACES:
         return False
@@ -121,13 +132,166 @@ def _read_only_uri(path: Path) -> str:
     return path.resolve().as_uri() + "?mode=ro"
 
 
+def _is_data_table_bs(tag) -> bool:
+    """Check if a BS4 tag is a data table (wikitable or mildtable)."""
+    classes = set(tag.get("class", []))
+    return bool(_DATA_TABLE_CLASSES & classes)
+
+
+def _expected_table_stats(
+    html: str,
+    min_cell_coverage_ratio: float = DEFAULT_THRESHOLDS.min_cell_coverage_ratio,
+) -> dict:
+    """Independent lightweight integrity check of the raw HTML.
+
+    Counts top-level data tables, their data rows, and non-empty cells using
+    BeautifulSoup directly — NOT reusing wiki_extract logic.
+
+    A top-level data table is one whose class intersects {wikitable, mildtable}
+    AND which is NOT nested inside another such data table.
+
+    Returns:
+        table_count: number of top-level data tables
+        total_data_rows: sum of data rows (rows with ≥1 <td>) across all top-level
+            tables, excluding rows that belong to a nested table
+        nonempty_cell_count: count of <td> in top-level tables (not nested) with
+            non-empty visible text
+    """
+    soup = BeautifulSoup(html, "lxml")
+
+    # Find all tables matching data-table classes
+    all_data_tables = [t for t in soup.find_all("table") if _is_data_table_bs(t)]
+
+    # Top-level = not nested inside another data table
+    top_level = []
+    for tbl in all_data_tables:
+        parent = tbl.find_parent(lambda t: t is not tbl and t.name == "table" and _is_data_table_bs(t))
+        if parent is None:
+            top_level.append(tbl)
+
+    total_data_rows = 0
+    nonempty_cell_count = 0
+
+    for tbl in top_level:
+        # Only <tr> whose nearest ancestor table is this table
+        for tr in tbl.find_all("tr"):
+            if tr.find_parent("table") is not tbl:
+                continue
+            # Count <td> cells belonging to this tr (nearest ancestor tr is this tr)
+            tds = [
+                td for td in tr.find_all("td")
+                if td.find_parent("tr") is tr and td.find_parent("table") is tbl
+            ]
+            if tds:
+                total_data_rows += 1
+                for td in tds:
+                    text = td.get_text(" ").strip()
+                    if text:
+                        nonempty_cell_count += 1
+
+    return {
+        "table_count": len(top_level),
+        "total_data_rows": total_data_rows,
+        "nonempty_cell_count": nonempty_cell_count,
+    }
+
+
+def _extract_page(
+    raw_html: bytes | None,
+    source_content: str | None,
+    min_cell_coverage_ratio: float = DEFAULT_THRESHOLDS.min_cell_coverage_ratio,
+) -> tuple[str, str | None, int, str | None]:
+    """Extract content and tables_json for a single page.
+
+    Tries raw_html first (gzip → html → extract_wiki → integrity check).
+    Falls back to source_content on any failure.
+
+    Returns:
+        (content, tables_json, fallback_reason_or_none, structural_warning_reason_or_none)
+        - content: final text content (may be empty string, never None)
+        - tables_json: JSON string or None
+        - fallback_reason: non-None string if we fell back to source content
+        - structural_warning: non-None string if integrity check flagged this page
+    """
+    from stellaris_mcp.wiki_extract import extract_wiki
+
+    source_content = source_content or ""
+
+    if raw_html is None:
+        return source_content, None, "no_raw_html", None
+
+    # Try gzip decode
+    try:
+        html = gzip.decompress(raw_html).decode("utf-8")
+    except Exception:
+        return source_content, None, "gzip_decode_failed", None
+
+    # Try extraction
+    try:
+        result = extract_wiki(html)
+    except Exception:
+        return source_content, None, "extract_wiki_failed", None
+
+    # Integrity check
+    expected = _expected_table_stats(html, min_cell_coverage_ratio)
+    output_table_count = len(result.tables)
+    output_data_rows = sum(len(t["rows"]) for t in result.tables)
+    output_nonempty_cells = sum(
+        1
+        for t in result.tables
+        for row in t["rows"]
+        for v in row["cells"].values()
+        if v
+    )
+
+    structural_warning: str | None = None
+    if expected["table_count"] > 0:
+        if output_table_count < expected["table_count"]:
+            structural_warning = (
+                f"table count shortfall: expected {expected['table_count']}, "
+                f"got {output_table_count}"
+            )
+        elif output_data_rows < expected["total_data_rows"]:
+            structural_warning = (
+                f"data row shortfall: expected {expected['total_data_rows']}, "
+                f"got {output_data_rows}"
+            )
+        elif (
+            expected["nonempty_cell_count"] > 0
+            and output_nonempty_cells
+            < expected["nonempty_cell_count"] * min_cell_coverage_ratio
+        ):
+            structural_warning = (
+                f"cell coverage shortfall: expected "
+                f"{expected['nonempty_cell_count'] * min_cell_coverage_ratio:.1f}, "
+                f"got {output_nonempty_cells}"
+            )
+
+    if structural_warning is not None:
+        # Fall back: use source content, tables_json=NULL
+        return source_content, None, "structural_warning", structural_warning
+
+    extracted_content = result.content
+    tables_json = json.dumps(result.tables, ensure_ascii=False) if result.tables is not None else None
+
+    # Use source content as ultimate fallback if extracted content is empty
+    final_content = extracted_content if extracted_content.strip() else source_content
+
+    return final_content, tables_json, None, None
+
+
+def _has_column(conn: sqlite3.Connection, table: str, column: str) -> bool:
+    return any(row[1] == column for row in conn.execute(f"PRAGMA table_info({table})"))
+
+
 def import_snapshot(source_db: Path, target_db: Path) -> dict:
     """Filtered snapshot sync from web-search source DB into the local query DB.
 
-    Selects the source site by exact canonical root_url (fails if absent or
-    duplicated). Within a single transaction: upserts qualifying pages, deletes
-    target pages no longer present in the qualifying set, and copies the source
-    site's last_crawled_at. Returns source/filtered/imported/deleted counts.
+    Re-extracts wiki tables from stored raw HTML (instead of copying web-search's
+    mangled markdown content). Runs an independent integrity check. Returns rich
+    metrics including fallback/warning stats.
+
+    Keeps the existing stale-deletion semantics scoped to the canonical site.
     """
     source_db = Path(source_db)
     target_db = Path(target_db)
@@ -145,26 +309,81 @@ def import_snapshot(source_db: Path, target_db: Path) -> dict:
             raise LookupError(f"multiple source sites with root_url={CANONICAL_ROOT!r}")
         src_site_id = sites[0]["id"]
         last_crawled = sites[0]["last_crawled_at"]
-        rows = src.execute(
-            "SELECT url, title, content, http_status FROM pages WHERE site_id = ?",
-            (src_site_id,),
-        ).fetchall()
+
+        # Detect legacy source (no raw_html column)
+        src_has_raw_html = _has_column(src, "pages", "raw_html")
+        if src_has_raw_html:
+            rows = src.execute(
+                "SELECT url, title, content, http_status, fetched_at, raw_html "
+                "FROM pages WHERE site_id = ?",
+                (src_site_id,),
+            ).fetchall()
+        else:
+            rows = src.execute(
+                "SELECT url, title, content, http_status, fetched_at, NULL AS raw_html "
+                "FROM pages WHERE site_id = ?",
+                (src_site_id,),
+            ).fetchall()
     finally:
         src.close()
 
     source_count = len(rows)
-    qualifying = [
-        r for r in rows if is_qualifying(r["url"], r["content"], r["http_status"])
-    ]
-    filtered_count = source_count - len(qualifying)
-    qualifying_urls = {r["url"] for r in qualifying}
 
+    # New is_qualifying: only filters on http_status + namespace + excluded query
+    eligible = [r for r in rows if is_qualifying(r["url"], r["http_status"])]
+    filtered_count = source_count - len(eligible)
+    eligible_total = len(eligible)
+
+    # Per-page extraction with fallback chain
+    pages_to_write: list[dict] = []
+    fallback_count = 0
+    structural_warnings: list[dict] = []
+    warned_pages = 0
+    structured_count = 0
+    rawhtml_with_data = 0
+
+    for r in eligible:
+        raw_html: bytes | None = r["raw_html"]
+        if raw_html is not None:
+            rawhtml_with_data += 1
+
+        content, tables_json, fallback_reason, structural_warning = _extract_page(
+            raw_html, r["content"]
+        )
+
+        if fallback_reason is not None:
+            fallback_count += 1
+        if structural_warning is not None:
+            warned_pages += 1
+            structural_warnings.append({"url": r["url"], "reason": structural_warning})
+        if tables_json is not None:
+            structured_count += 1
+
+        pages_to_write.append(
+            {
+                "url": r["url"],
+                "title": r["title"],
+                "content": content,
+                "http_status": r["http_status"],
+                "fetched_at": r["fetched_at"],
+                "tables_json": tables_json,
+            }
+        )
+
+    eligible_urls = {p["url"] for p in pages_to_write}
+    rawhtml_ratio = rawhtml_with_data / eligible_total if eligible_total > 0 else 0.0
+
+    # Write to target
     target_db.parent.mkdir(parents=True, exist_ok=True)
     tgt = sqlite3.connect(target_db)
     tgt.row_factory = sqlite3.Row
     try:
         tgt.executescript(SCHEMA)
-        with tgt:  # single transaction (commit on success / rollback on error)
+        # Migration: add tables_json if missing
+        if not _has_column(tgt, "pages", "tables_json"):
+            tgt.execute("ALTER TABLE pages ADD COLUMN tables_json TEXT")
+
+        with tgt:  # single transaction
             tgt.execute(
                 "INSERT INTO sites(root_url, domain, last_crawled_at) VALUES (?,?,?) "
                 "ON CONFLICT(root_url) DO UPDATE SET last_crawled_at = excluded.last_crawled_at",
@@ -180,21 +399,30 @@ def import_snapshot(source_db: Path, target_db: Path) -> dict:
                     "SELECT url FROM pages WHERE site_id = ?", (tgt_site_id,)
                 )
             }
-            stale = existing - qualifying_urls
+            stale = existing - eligible_urls
             for url in stale:
                 tgt.execute(
                     "DELETE FROM pages WHERE site_id = ? AND url = ?",
                     (tgt_site_id, url),
                 )
 
-            for r in qualifying:
+            for p in pages_to_write:
                 tgt.execute(
-                    "INSERT INTO pages(site_id, url, title, content, http_status, fetched_at) "
-                    "VALUES (?,?,?,?,?, datetime('now')) "
+                    "INSERT INTO pages(site_id, url, title, content, http_status, fetched_at, tables_json) "
+                    "VALUES (?,?,?,?,?,?,?) "
                     "ON CONFLICT(site_id, url) DO UPDATE SET "
                     "  title=excluded.title, content=excluded.content, "
-                    "  http_status=excluded.http_status, fetched_at=excluded.fetched_at",
-                    (tgt_site_id, r["url"], r["title"], r["content"], r["http_status"]),
+                    "  http_status=excluded.http_status, fetched_at=excluded.fetched_at, "
+                    "  tables_json=excluded.tables_json",
+                    (
+                        tgt_site_id,
+                        p["url"],
+                        p["title"],
+                        p["content"],
+                        p["http_status"],
+                        p["fetched_at"],
+                        p["tables_json"],
+                    ),
                 )
     finally:
         tgt.close()
@@ -202,6 +430,12 @@ def import_snapshot(source_db: Path, target_db: Path) -> dict:
     return {
         "source_count": source_count,
         "filtered_count": filtered_count,
-        "imported_count": len(qualifying),
+        "imported_count": len(pages_to_write),
         "deleted_count": len(stale),
+        "eligible_total": eligible_total,
+        "fallback_count": fallback_count,
+        "structural_warnings": structural_warnings,
+        "warned_pages": warned_pages,
+        "rawhtml_ratio": rawhtml_ratio,
+        "structured_count": structured_count,
     }
