@@ -636,19 +636,20 @@ def publish_snapshot(
         except Exception as exc:
             raise ImportFailed(str(exc)) from exc
 
-        # ── Step 5: zero-denominator guard ───────────────────────────────────
+        # ── Step 6: mode detection (before the empty guard, so the reported
+        # mode never contradicts rawhtml_ratio — 0.0 reads as legacy) ─────────
         eligible_total: int = metrics["eligible_total"]
+        rawhtml_ratio: float = metrics["rawhtml_ratio"]
+        mode = "structured" if rawhtml_ratio >= thresholds.min_rawhtml_ratio else "legacy"
+
+        # ── Step 5: zero-denominator guard ───────────────────────────────────
         if eligible_total == 0:
             return PublishResult(
                 replaced=False,
-                mode="structured",
+                mode=mode,
                 metrics=metrics,
                 failures=[Failure(FailureCode.EMPTY_SOURCE, "eligible_total == 0")],
             )
-
-        # ── Step 6: mode detection ────────────────────────────────────────────
-        rawhtml_ratio: float = metrics["rawhtml_ratio"]
-        mode = "structured" if rawhtml_ratio >= thresholds.min_rawhtml_ratio else "legacy"
 
         if mode == "legacy" and not allow_legacy:
             return PublishResult(
