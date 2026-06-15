@@ -154,3 +154,101 @@ def test_import_fails_when_root_missing(tmp_path: Path) -> None:
     )
     with pytest.raises(LookupError):
         import_snapshot(src, tgt)
+
+
+# ---------------------------------------------------------------------------
+# Thresholds
+# ---------------------------------------------------------------------------
+
+from stellaris_mcp.importer import DEFAULT_THRESHOLDS, FailureCode, PublishError, Thresholds  # noqa: E402
+
+
+def test_default_thresholds_values() -> None:
+    assert isinstance(DEFAULT_THRESHOLDS, Thresholds)
+    assert DEFAULT_THRESHOLDS.max_warned_ratio == 0.05
+    assert DEFAULT_THRESHOLDS.max_fallback_ratio == 0.05
+    assert DEFAULT_THRESHOLDS.min_pagecount_ratio == 0.9
+    assert DEFAULT_THRESHOLDS.min_rawhtml_ratio == 0.5
+    assert DEFAULT_THRESHOLDS.min_column_nonempty_ratio == 0.8
+    assert DEFAULT_THRESHOLDS.min_cell_coverage_ratio == 0.9
+
+
+def test_thresholds_valid_custom() -> None:
+    t = Thresholds(max_warned_ratio=0.0, min_rawhtml_ratio=1.0)
+    assert t.max_warned_ratio == 0.0
+    assert t.min_rawhtml_ratio == 1.0
+
+
+def test_thresholds_out_of_range_raises() -> None:
+    with pytest.raises(ValueError, match="max_warned_ratio"):
+        Thresholds(max_warned_ratio=-0.1)
+    with pytest.raises(ValueError, match="min_pagecount_ratio"):
+        Thresholds(min_pagecount_ratio=1.5)
+
+
+def test_thresholds_bool_rejected() -> None:
+    with pytest.raises(ValueError):
+        Thresholds(max_warned_ratio=True)
+    with pytest.raises(ValueError):
+        Thresholds(min_rawhtml_ratio=False)
+
+
+def test_thresholds_non_numeric_rejected() -> None:
+    with pytest.raises(ValueError):
+        Thresholds(max_warned_ratio="0.5")  # type: ignore[arg-type]
+
+
+def test_thresholds_is_frozen() -> None:
+    t = Thresholds()
+    with pytest.raises((AttributeError, TypeError)):
+        t.max_warned_ratio = 0.9  # type: ignore[misc]
+
+
+# ---------------------------------------------------------------------------
+# FailureCode
+# ---------------------------------------------------------------------------
+
+
+def test_failure_code_members() -> None:
+    expected = {
+        "EMPTY_SOURCE",
+        "PAGECOUNT_TOO_LOW",
+        "WARNED_RATIO_EXCEEDED",
+        "FALLBACK_RATIO_EXCEEDED",
+        "GOLDEN_PAGE_MISSING",
+        "GOLDEN_PAGE_STRUCTURE",
+        "LEGACY_REQUIRES_OVERRIDE",
+    }
+    assert {c.name for c in FailureCode} == expected
+
+
+def test_failure_code_values_are_name_strings() -> None:
+    for member in FailureCode:
+        assert member.value == member.name
+
+
+# ---------------------------------------------------------------------------
+# PublishError hierarchy
+# ---------------------------------------------------------------------------
+
+from stellaris_mcp.importer import (  # noqa: E402
+    BackupFailed,
+    ImportFailed,
+    ReplaceFailed,
+    SourceUnreadable,
+)
+
+
+def test_publish_error_subclasses_exist() -> None:
+    for cls in (SourceUnreadable, BackupFailed, ImportFailed, ReplaceFailed):
+        assert issubclass(cls, PublishError)
+
+
+def test_publish_error_subclass_set_is_exact() -> None:
+    expected = {"SourceUnreadable", "BackupFailed", "ImportFailed", "ReplaceFailed"}
+    actual = {cls.__name__ for cls in PublishError.__subclasses__()}
+    assert actual == expected
+
+
+def test_publish_error_is_exception() -> None:
+    assert issubclass(PublishError, Exception)

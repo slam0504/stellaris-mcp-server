@@ -1,11 +1,71 @@
 from __future__ import annotations
 
+import enum
 import sqlite3
+from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
 from stellaris_mcp.config import CANONICAL_ROOT, DOMAIN
 from stellaris_mcp.storage import SCHEMA
+
+@dataclass(frozen=True)
+class Thresholds:
+    max_warned_ratio: float = 0.05
+    max_fallback_ratio: float = 0.05
+    min_pagecount_ratio: float = 0.9
+    min_rawhtml_ratio: float = 0.5
+    min_column_nonempty_ratio: float = 0.8
+    min_cell_coverage_ratio: float = 0.9
+
+    def __post_init__(self) -> None:
+        for field in (
+            "max_warned_ratio",
+            "max_fallback_ratio",
+            "min_pagecount_ratio",
+            "min_rawhtml_ratio",
+            "min_column_nonempty_ratio",
+            "min_cell_coverage_ratio",
+        ):
+            v = getattr(self, field)
+            if isinstance(v, bool) or not isinstance(v, (int, float)):
+                raise ValueError(f"{field} must be a float in [0.0, 1.0], got {v!r}")
+            if not (0.0 <= v <= 1.0):
+                raise ValueError(f"{field} must be in [0.0, 1.0], got {v!r}")
+
+
+DEFAULT_THRESHOLDS = Thresholds()
+
+
+class FailureCode(enum.Enum):
+    EMPTY_SOURCE = "EMPTY_SOURCE"
+    PAGECOUNT_TOO_LOW = "PAGECOUNT_TOO_LOW"
+    WARNED_RATIO_EXCEEDED = "WARNED_RATIO_EXCEEDED"
+    FALLBACK_RATIO_EXCEEDED = "FALLBACK_RATIO_EXCEEDED"
+    GOLDEN_PAGE_MISSING = "GOLDEN_PAGE_MISSING"
+    GOLDEN_PAGE_STRUCTURE = "GOLDEN_PAGE_STRUCTURE"
+    LEGACY_REQUIRES_OVERRIDE = "LEGACY_REQUIRES_OVERRIDE"
+
+
+class PublishError(Exception):
+    pass
+
+
+class SourceUnreadable(PublishError):
+    pass
+
+
+class BackupFailed(PublishError):
+    pass
+
+
+class ImportFailed(PublishError):
+    pass
+
+
+class ReplaceFailed(PublishError):
+    pass
+
 
 EXCLUDED_NAMESPACES = frozenset(
     {
