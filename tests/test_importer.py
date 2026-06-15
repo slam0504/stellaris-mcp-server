@@ -706,3 +706,512 @@ def test_rawhtml_ratio_zero_when_no_eligible(tmp_path: Path) -> None:
     m = import_snapshot(src, tgt)
     assert m["eligible_total"] == 0
     assert m["rawhtml_ratio"] == 0.0
+
+
+# ---------------------------------------------------------------------------
+# Task 4: publish_snapshot
+# ---------------------------------------------------------------------------
+
+import gzip as _gzip_mod  # noqa: E402
+import os  # noqa: E402
+
+from stellaris_mcp.importer import (  # noqa: E402
+    Failure,
+    PublishResult,
+    publish_snapshot,
+)
+
+FIXTURES_DIR = Path(__file__).parent / "fixtures"
+
+# Golden-page URLs from golden.py
+_ORIGIN_URL = "https://stellaris.paradoxwikis.com/Origin"
+_CIVICS_URL = "https://stellaris.paradoxwikis.com/Civics"
+_BIOTRAITS_URL = "https://stellaris.paradoxwikis.com/Biological_traits"
+
+# Filler (non-golden) pages – unique so they don't inflate ratios too much.
+_FILLER_PAGES_COUNT = 10
+
+
+def _golden_raw_html(name: str) -> bytes:
+    """Load fixture gzip bytes for origin/civics/biological_traits."""
+    return (FIXTURES_DIR / f"{name}.html.gz").read_bytes()
+
+
+def _make_full_source(
+    path: Path,
+    *,
+    include_golden: bool = True,
+    filler_count: int = _FILLER_PAGES_COUNT,
+    extra_pages: list[tuple] | None = None,
+    use_raw_html: bool = True,
+    last_crawled: str = "2026-06-15 00:00:00",
+) -> None:
+    """Build a realistic source DB with golden pages (from fixtures) + fillers.
+
+    include_golden=False → omit the 3 golden pages (GOLDEN_PAGE_MISSING gate fires).
+    use_raw_html=False → all raw_html NULL (legacy mode).
+    """
+    pages: list[tuple] = []
+
+    if include_golden:
+        pages += [
+            (_ORIGIN_URL, "Origin", "origin text", 200,
+             _golden_raw_html("origin") if use_raw_html else None),
+            (_CIVICS_URL, "Civics", "civics text", 200,
+             _golden_raw_html("civics") if use_raw_html else None),
+            (_BIOTRAITS_URL, "Biological traits", "biotraits text", 200,
+             _golden_raw_html("biological_traits") if use_raw_html else None),
+        ]
+
+    base = "https://stellaris.paradoxwikis.com"
+    simple_gz = _gzip_mod.compress(b"<html><body><div id='mw-content-text'><div class='mw-parser-output'><p>hello</p></div></div></body></html>")
+    for i in range(filler_count):
+        raw = simple_gz if use_raw_html else None
+        pages.append((f"{base}/Filler{i}", f"Filler{i}", f"content {i}", 200, raw))
+
+    if extra_pages:
+        pages.extend(extra_pages)
+
+    _make_source_v2(path, pages, last_crawled=last_crawled, include_raw_html=True)
+
+
+def _no_staging_files(directory: Path) -> bool:
+    return not any(directory.glob("*.staging"))
+
+
+# ── Happy path (structured) ──────────────────────────────────────────────────
+
+def test_publish_happy_path_structured(tmp_path: Path) -> None:
+    """publish_snapshot with golden pages + fillers, no live DB → replaced=True, structured."""
+    src = tmp_path / "source.db"
+    tgt = tmp_path / "stellaris.db"
+    _make_full_source(src)
+
+    result = publish_snapshot(src, tgt)
+
+    assert result.replaced is True
+    assert result.mode == "structured"
+    assert result.failures == []
+    assert tgt.exists()
+    store = ReadOnlyStore(tgt)
+    page = store.get_page(_ORIGIN_URL)
+    assert page["match"] == "url"
+    assert _no_staging_files(tmp_path)
+
+
+def test_publish_custom_target_path(tmp_path: Path) -> None:
+    """target_db path is honoured correctly."""
+    src = tmp_path / "source.db"
+    tgt = tmp_path / "subdir" / "my.db"
+    tgt.parent.mkdir()
+    _make_full_source(src)
+
+    result = publish_snapshot(src, tgt)
+
+    assert result.replaced is True
+    assert tgt.exists()
+    assert _no_staging_files(tgt.parent)
+
+
+# ── PublishResult / Failure types ───────────────────────────────────────────
+
+def test_publish_result_and_failure_types() -> None:
+    """PublishResult and Failure are importable dataclasses with expected fields."""
+    f = Failure(code=FailureCode.EMPTY_SOURCE, detail="test")
+    assert f.code is FailureCode.EMPTY_SOURCE
+    assert f.detail == "test"
+
+    r = PublishResult(replaced=False, mode="structured", metrics={}, failures=[f])
+    assert r.replaced is False
+    assert r.failures[0] is f
+
+
+# ── Existing live target is upgraded (non-canonical rows survive) ────────────
+
+def test_publish_upgrades_existing_live_target(tmp_path: Path) -> None:
+    """When live target already exists, publish replaces it and non-canonical rows survive."""
+    src = tmp_path / "source.db"
+    tgt = tmp_path / "stellaris.db"
+
+    # Create a live target with a non-canonical site + page
+    _make_full_source(src)
+    publish_snapshot(src, tgt)  # initial publish, live target now exists
+
+    # Add a non-canonical site row directly into live target
+    live_conn = sqlite3.connect(tgt)
+    live_conn.executescript("""
+        INSERT OR IGNORE INTO sites(root_url, domain, last_crawled_at)
+        VALUES ('https://other.example.com/Wiki', 'other.example.com', '2026-01-01');
+    """)
+    other_sid = live_conn.execute(
+        "SELECT id FROM sites WHERE root_url='https://other.example.com/Wiki'"
+    ).fetchone()[0]
+    live_conn.execute(
+        "INSERT INTO pages(site_id, url, title, content, http_status) VALUES (?,?,?,?,?)",
+        (other_sid, "https://other.example.com/Wiki/Page1", "OtherPage", "other content", 200),
+    )
+    live_conn.commit()
+    live_conn.close()
+
+    # Second publish
+    src2 = tmp_path / "source2.db"
+    _make_full_source(src2)
+    result = publish_snapshot(src2, tgt)
+
+    assert result.replaced is True
+    # Canonical pages exist
+    store = ReadOnlyStore(tgt)
+    assert store.get_page(_ORIGIN_URL)["match"] == "url"
+
+    # Non-canonical row was backed up into staging then atomically replaced — it should survive
+    live_conn2 = sqlite3.connect(tgt)
+    other_page = live_conn2.execute(
+        "SELECT url FROM pages WHERE url='https://other.example.com/Wiki/Page1'"
+    ).fetchone()
+    live_conn2.close()
+    assert other_page is not None, "non-canonical row from live target must survive publish"
+    assert _no_staging_files(tmp_path)
+
+
+# ── Validation fail → no replace ────────────────────────────────────────────
+
+def test_publish_golden_page_missing_no_replace(tmp_path: Path) -> None:
+    """Golden page absent from source → replaced=False, GOLDEN_PAGE_MISSING, live target unchanged."""
+    src = tmp_path / "source.db"
+    tgt = tmp_path / "stellaris.db"
+
+    # Pre-create a live target (so we can verify it's unchanged)
+    _make_full_source(src)
+    publish_snapshot(src, tgt)
+    original_size = tgt.stat().st_size
+
+    # New source without golden pages
+    src2 = tmp_path / "source2.db"
+    _make_full_source(src2, include_golden=False)
+    result = publish_snapshot(src2, tgt)
+
+    assert result.replaced is False
+    assert any(f.code == FailureCode.GOLDEN_PAGE_MISSING for f in result.failures)
+    # Live target unchanged
+    assert tgt.stat().st_size == original_size
+    assert _no_staging_files(tmp_path)
+
+
+def test_publish_golden_key_column_empty_no_replace(tmp_path: Path) -> None:
+    """Golden page present but key column all-empty → GOLDEN_PAGE_STRUCTURE, no replace."""
+    # Build a source with a custom Origin HTML that has required columns but empty key data
+    empty_col_html = """\
+<html><body><div id="mw-content-text"><div class="mw-parser-output">
+<table class="wikitable">
+<tr><th>Origin</th><th>Effects</th><th>Spawn weight</th></tr>
+<tr><td></td><td></td><td></td></tr>
+<tr><td></td><td></td><td></td></tr>
+<tr><td></td><td></td><td></td></tr>
+</table>
+</div></div></body></html>"""
+
+    src = tmp_path / "source.db"
+    tgt = tmp_path / "stellaris.db"
+    pages: list[tuple] = [
+        (_ORIGIN_URL, "Origin", "origin", 200, _gzip_mod.compress(empty_col_html.encode())),
+        (_CIVICS_URL, "Civics", "civics", 200, _golden_raw_html("civics")),
+        (_BIOTRAITS_URL, "Biological traits", "bio", 200, _golden_raw_html("biological_traits")),
+    ]
+    simple_gz = _gzip_mod.compress(b"<html><body><div id='mw-content-text'><div class='mw-parser-output'><p>x</p></div></div></body></html>")
+    for i in range(5):
+        pages.append((f"https://stellaris.paradoxwikis.com/Filler{i}", f"Filler{i}", "c", 200, simple_gz))
+    _make_source_v2(src, pages)
+
+    result = publish_snapshot(src, tgt)
+
+    assert result.replaced is False
+    structure_failures = [f for f in result.failures if f.code == FailureCode.GOLDEN_PAGE_STRUCTURE]
+    assert structure_failures, f"Expected GOLDEN_PAGE_STRUCTURE, got {result.failures}"
+    assert not tgt.exists()
+    assert _no_staging_files(tmp_path)
+
+
+# ── Pagecount gate ───────────────────────────────────────────────────────────
+
+def test_publish_pagecount_too_low_no_replace(tmp_path: Path) -> None:
+    """Source has < 0.9× canonical pages of live target → PAGECOUNT_TOO_LOW, no replace."""
+    src = tmp_path / "source.db"
+    tgt = tmp_path / "stellaris.db"
+
+    # Live target: golden + 20 fillers (23 total canonical)
+    _make_full_source(src, filler_count=20)
+    publish_snapshot(src, tgt)
+    live_count = ReadOnlyStore(tgt).stats()["page_count"]
+    assert live_count == 23
+
+    # New source: only golden (3 pages) — well below 0.9 * 23 = 20.7
+    src2 = tmp_path / "source2.db"
+    _make_full_source(src2, filler_count=0)
+    result = publish_snapshot(src2, tgt)
+
+    assert result.replaced is False
+    assert any(f.code == FailureCode.PAGECOUNT_TOO_LOW for f in result.failures)
+    # live target unchanged
+    assert ReadOnlyStore(tgt).stats()["page_count"] == live_count
+    assert _no_staging_files(tmp_path)
+
+
+# ── EMPTY_SOURCE ─────────────────────────────────────────────────────────────
+
+def test_publish_empty_source_no_replace(tmp_path: Path) -> None:
+    """Source with zero eligible pages → EMPTY_SOURCE, no divide-by-zero, no replace."""
+    src = tmp_path / "source.db"
+    tgt = tmp_path / "stellaris.db"
+    # Only excluded-namespace page → eligible_total == 0
+    _make_source_v2(
+        src,
+        [("https://stellaris.paradoxwikis.com/Special:Log", "Log", "x", 200, None)],
+    )
+    result = publish_snapshot(src, tgt)
+
+    assert result.replaced is False
+    assert len(result.failures) == 1
+    assert result.failures[0].code == FailureCode.EMPTY_SOURCE
+    assert not tgt.exists()
+    assert _no_staging_files(tmp_path)
+
+
+# ── Legacy mode ──────────────────────────────────────────────────────────────
+
+def test_publish_legacy_no_override_rejected(tmp_path: Path) -> None:
+    """Legacy source (rawhtml_ratio≈0) without allow_legacy → LEGACY_REQUIRES_OVERRIDE."""
+    src = tmp_path / "source.db"
+    tgt = tmp_path / "stellaris.db"
+    _make_full_source(src, use_raw_html=False)
+
+    result = publish_snapshot(src, tgt, allow_legacy=False)
+
+    assert result.replaced is False
+    assert result.mode == "legacy"
+    assert any(f.code == FailureCode.LEGACY_REQUIRES_OVERRIDE for f in result.failures)
+    assert not tgt.exists()
+    assert _no_staging_files(tmp_path)
+
+
+def test_publish_legacy_with_override_replaces(tmp_path: Path) -> None:
+    """Legacy source + allow_legacy=True → skips structural gates, mode==legacy, replaces."""
+    src = tmp_path / "source.db"
+    tgt = tmp_path / "stellaris.db"
+    _make_full_source(src, use_raw_html=False)
+
+    result = publish_snapshot(src, tgt, allow_legacy=True)
+
+    assert result.replaced is True
+    assert result.mode == "legacy"
+    assert result.failures == []
+    assert tgt.exists()
+    assert _no_staging_files(tmp_path)
+
+
+def test_publish_legacy_with_override_applies_pagecount_gate(tmp_path: Path) -> None:
+    """Legacy + allow_legacy=True still applies the pagecount gate when live target exists."""
+    src = tmp_path / "source.db"
+    tgt = tmp_path / "stellaris.db"
+
+    # Create live target with 20+ pages (using structured source so it publishes)
+    _make_full_source(src, filler_count=20)
+    publish_snapshot(src, tgt)
+    live_count = ReadOnlyStore(tgt).stats()["page_count"]
+    assert live_count == 23
+
+    # Legacy source with only 1 page → below 0.9 * 23 = 20.7
+    src2 = tmp_path / "source2.db"
+    _make_source_v2(
+        src2,
+        [("https://stellaris.paradoxwikis.com/SinglePage", "SinglePage", "content", 200, None)],
+        include_raw_html=False,
+    )
+    result = publish_snapshot(src2, tgt, allow_legacy=True)
+
+    assert result.replaced is False
+    assert result.mode == "legacy"
+    assert any(f.code == FailureCode.PAGECOUNT_TOO_LOW for f in result.failures)
+    assert ReadOnlyStore(tgt).stats()["page_count"] == live_count
+    assert _no_staging_files(tmp_path)
+
+
+# ── Operational errors raise + cleanup ───────────────────────────────────────
+
+def test_publish_source_unreadable_raises_and_cleans(tmp_path: Path) -> None:
+    """Source DB missing canonical site → SourceUnreadable raised, no staging leak, live unchanged."""
+    src = tmp_path / "source.db"
+    tgt = tmp_path / "stellaris.db"
+
+    # Source has wrong root_url → import_snapshot raises LookupError
+    _make_source_v2(
+        src,
+        [("https://stellaris.paradoxwikis.com/Empire", "Empire", "c", 200, None)],
+        root="https://stellaris.paradoxwikis.com/Different",
+    )
+
+    with pytest.raises(SourceUnreadable):
+        publish_snapshot(src, tgt)
+
+    assert not tgt.exists()
+    assert _no_staging_files(tmp_path)
+
+
+def test_publish_backup_failed_raises_and_cleans(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """BackupFailed raised when _sqlite_backup throws; no staging leak, live unchanged."""
+    import stellaris_mcp.importer as _importer_mod
+
+    src = tmp_path / "source.db"
+    tgt = tmp_path / "stellaris.db"
+
+    # Build live target first
+    _make_full_source(src)
+    publish_snapshot(src, tgt)
+
+    src2 = tmp_path / "source2.db"
+    _make_full_source(src2)
+
+    def _boom(src_path: Path, dst_path: Path) -> None:
+        raise OSError("simulated backup failure")
+
+    monkeypatch.setattr(_importer_mod, "_sqlite_backup", _boom)
+
+    with pytest.raises(BackupFailed):
+        publish_snapshot(src2, tgt)
+
+    # Live target still intact (monkeypatch auto-undone after test)
+    assert ReadOnlyStore(tgt).stats()["page_count"] > 0
+    assert _no_staging_files(tmp_path)
+
+
+def test_publish_replace_failed_raises_and_cleans(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """ReplaceFailed raised when os.replace throws; no staging leak, live unchanged."""
+    import stellaris_mcp.importer as _importer_mod
+
+    src = tmp_path / "source.db"
+    tgt = tmp_path / "stellaris.db"
+    _make_full_source(src)
+
+    original_replace = os.replace
+
+    def _boom(src_path: str, dst_path: str) -> None:  # noqa: ANN001
+        raise OSError("simulated replace failure")
+
+    monkeypatch.setattr(_importer_mod.os, "replace", _boom)
+
+    with pytest.raises(ReplaceFailed):
+        publish_snapshot(src, tgt)
+
+    monkeypatch.setattr(_importer_mod.os, "replace", original_replace)
+    assert not tgt.exists()
+    assert _no_staging_files(tmp_path)
+
+
+# ── Sidecar fail-closed ───────────────────────────────────────────────────────
+
+def test_publish_sidecar_wal_raises_replace_failed(tmp_path: Path) -> None:
+    """Live target + -wal sidecar → ReplaceFailed raised, sidecar untouched, live unchanged."""
+    src = tmp_path / "source.db"
+    tgt = tmp_path / "stellaris.db"
+    _make_full_source(src)
+
+    # Create a live target
+    publish_snapshot(src, tgt)
+
+    # Simulate a WAL sidecar (anomaly)
+    wal = Path(str(tgt) + "-wal")
+    wal.write_bytes(b"fake-wal-data")
+
+    src2 = tmp_path / "source2.db"
+    _make_full_source(src2)
+
+    with pytest.raises(ReplaceFailed):
+        publish_snapshot(src2, tgt)
+
+    # Sidecar must still be present and unchanged
+    assert wal.exists()
+    assert wal.read_bytes() == b"fake-wal-data"
+    assert _no_staging_files(tmp_path)
+
+
+def test_publish_sidecar_shm_raises_replace_failed(tmp_path: Path) -> None:
+    """Live target + -shm sidecar → ReplaceFailed raised immediately."""
+    src = tmp_path / "source.db"
+    tgt = tmp_path / "stellaris.db"
+    _make_full_source(src)
+    publish_snapshot(src, tgt)
+
+    shm = Path(str(tgt) + "-shm")
+    shm.write_bytes(b"fake-shm")
+
+    src2 = tmp_path / "source2.db"
+    _make_full_source(src2)
+
+    with pytest.raises(ReplaceFailed):
+        publish_snapshot(src2, tgt)
+
+    assert shm.exists()
+    assert _no_staging_files(tmp_path)
+
+
+# ── No staging leak (explicit) ────────────────────────────────────────────────
+
+def test_no_staging_leak_on_validation_failure(tmp_path: Path) -> None:
+    """Validation failure (no golden pages) → no .staging file left behind."""
+    src = tmp_path / "source.db"
+    tgt = tmp_path / "stellaris.db"
+    _make_full_source(src, include_golden=False)
+
+    result = publish_snapshot(src, tgt)
+
+    assert result.replaced is False
+    assert _no_staging_files(tmp_path)
+
+
+def test_no_staging_leak_on_success(tmp_path: Path) -> None:
+    """Successful publish → no .staging file left behind."""
+    src = tmp_path / "source.db"
+    tgt = tmp_path / "stellaris.db"
+    _make_full_source(src)
+
+    result = publish_snapshot(src, tgt)
+
+    assert result.replaced is True
+    assert _no_staging_files(tmp_path)
+
+
+# ── PublishResult metrics populated ──────────────────────────────────────────
+
+def test_publish_result_metrics_populated(tmp_path: Path) -> None:
+    """PublishResult.metrics is the dict returned by import_snapshot."""
+    src = tmp_path / "source.db"
+    tgt = tmp_path / "stellaris.db"
+    _make_full_source(src)
+
+    result = publish_snapshot(src, tgt)
+
+    assert result.replaced is True
+    assert "eligible_total" in result.metrics
+    assert "rawhtml_ratio" in result.metrics
+    assert result.metrics["eligible_total"] > 0
+
+
+# ── Multiple failures collected (no short-circuit) ────────────────────────────
+
+def test_publish_all_failures_collected(tmp_path: Path) -> None:
+    """Pagecount gate AND golden gate both fire → both failures in result."""
+    src = tmp_path / "source.db"
+    tgt = tmp_path / "stellaris.db"
+
+    # Live target with 20 fillers + golden (23 pages)
+    _make_full_source(src, filler_count=20)
+    publish_snapshot(src, tgt)
+
+    # New source: no golden + only 1 page → both PAGECOUNT_TOO_LOW and GOLDEN_PAGE_MISSING
+    src2 = tmp_path / "source2.db"
+    _make_full_source(src2, include_golden=False, filler_count=1)
+    result = publish_snapshot(src2, tgt)
+
+    assert result.replaced is False
+    codes = {f.code for f in result.failures}
+    assert FailureCode.PAGECOUNT_TOO_LOW in codes
+    assert FailureCode.GOLDEN_PAGE_MISSING in codes

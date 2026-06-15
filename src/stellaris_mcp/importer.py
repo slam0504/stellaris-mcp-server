@@ -3,8 +3,10 @@ from __future__ import annotations
 import enum
 import gzip
 import json
+import os
 import sqlite3
-from dataclasses import dataclass
+import tempfile
+from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
@@ -24,7 +26,7 @@ class Thresholds:
     min_cell_coverage_ratio: float = 0.9
 
     def __post_init__(self) -> None:
-        for field in (
+        for fname in (
             "max_warned_ratio",
             "max_fallback_ratio",
             "min_pagecount_ratio",
@@ -32,11 +34,11 @@ class Thresholds:
             "min_column_nonempty_ratio",
             "min_cell_coverage_ratio",
         ):
-            v = getattr(self, field)
+            v = getattr(self, fname)
             if isinstance(v, bool) or not isinstance(v, (int, float)):
-                raise ValueError(f"{field} must be a float in [0.0, 1.0], got {v!r}")
+                raise ValueError(f"{fname} must be a float in [0.0, 1.0], got {v!r}")
             if not (0.0 <= v <= 1.0):
-                raise ValueError(f"{field} must be in [0.0, 1.0], got {v!r}")
+                raise ValueError(f"{fname} must be in [0.0, 1.0], got {v!r}")
 
 
 DEFAULT_THRESHOLDS = Thresholds()
@@ -439,3 +441,294 @@ def import_snapshot(source_db: Path, target_db: Path) -> dict:
         "rawhtml_ratio": rawhtml_ratio,
         "structured_count": structured_count,
     }
+
+
+# ---------------------------------------------------------------------------
+# publish_snapshot — new types
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Failure:
+    code: FailureCode
+    detail: str
+
+
+@dataclass
+class PublishResult:
+    replaced: bool
+    mode: str
+    metrics: dict
+    failures: list[Failure] = field(default_factory=list)
+
+
+# ---------------------------------------------------------------------------
+# publish_snapshot — private helpers
+# ---------------------------------------------------------------------------
+
+
+def _sqlite_backup(src_path: Path, dst_path: Path) -> None:
+    """Copy src SQLite DB to dst via the Online Backup API (consistent snapshot)."""
+    src_conn = sqlite3.connect(src_path)
+    dst_conn = sqlite3.connect(dst_path)
+    try:
+        src_conn.backup(dst_conn)
+    finally:
+        dst_conn.close()
+        src_conn.close()
+
+
+def _count_canonical_pages(db_path: Path) -> int:
+    """Count canonical-site pages in *db_path*.  Returns 0 if the DB doesn't exist."""
+    if not db_path.exists():
+        return 0
+    conn = sqlite3.connect(db_path)
+    try:
+        row = conn.execute(
+            "SELECT COUNT(*) FROM pages p "
+            "JOIN sites s ON s.id = p.site_id "
+            "WHERE s.root_url = ?",
+            (CANONICAL_ROOT,),
+        ).fetchone()
+        return int(row[0]) if row else 0
+    except sqlite3.DatabaseError:
+        return 0
+    finally:
+        conn.close()
+
+
+def _apply_aliases(columns: list[str], aliases: dict[str, str]) -> list[str]:
+    return [aliases.get(col, col) for col in columns]
+
+
+def _run_golden_gate(
+    staging: Path,
+    thresholds: Thresholds,
+) -> list[Failure]:
+    """Check golden pages in staging DB.  Returns a (possibly empty) list of Failure."""
+    from stellaris_mcp.golden import GOLDEN_PAGES
+    from stellaris_mcp.storage import ReadOnlyStore
+
+    failures: list[Failure] = []
+    store = ReadOnlyStore(staging)
+
+    for page in GOLDEN_PAGES:
+        res = store.get_page(page.url)
+        if res["match"] not in {"url", "title"}:
+            failures.append(Failure(FailureCode.GOLDEN_PAGE_MISSING, page.url))
+            continue
+
+        tables: list[dict] = res["tables"]
+
+        # Find main table: first table whose alias-mapped columns ⊇ required_columns
+        main_table: dict | None = None
+        for tbl in tables:
+            mapped = set(_apply_aliases(tbl["columns"], page.column_aliases))
+            if page.required_columns.issubset(mapped):
+                main_table = tbl
+                break
+
+        if main_table is None:
+            failures.append(
+                Failure(
+                    FailureCode.GOLDEN_PAGE_STRUCTURE,
+                    f"{page.url}: no table with required columns {page.required_columns}",
+                )
+            )
+            continue
+
+        # Check key_columns non-empty ratio
+        mapped_cols = _apply_aliases(main_table["columns"], page.column_aliases)
+        rows = main_table["rows"]
+        total_rows = len(rows)
+
+        for key_col in page.key_columns:
+            if key_col not in mapped_cols:
+                failures.append(
+                    Failure(
+                        FailureCode.GOLDEN_PAGE_STRUCTURE,
+                        f"{page.url}: key column {key_col!r} not found in mapped columns",
+                    )
+                )
+                continue
+
+            mapped_idx = mapped_cols.index(key_col)
+            orig_col = main_table["columns"][mapped_idx]
+
+            if total_rows == 0:
+                ratio = 0.0
+            else:
+                nonempty = sum(
+                    1
+                    for row in rows
+                    if str(row["cells"].get(orig_col, "")).strip()
+                )
+                ratio = nonempty / total_rows
+
+            if ratio < thresholds.min_column_nonempty_ratio:
+                failures.append(
+                    Failure(
+                        FailureCode.GOLDEN_PAGE_STRUCTURE,
+                        (
+                            f"{page.url}: column {key_col!r} non-empty ratio "
+                            f"{ratio:.3f} < floor {thresholds.min_column_nonempty_ratio}"
+                        ),
+                    )
+                )
+
+    return failures
+
+
+# ---------------------------------------------------------------------------
+# publish_snapshot — public API
+# ---------------------------------------------------------------------------
+
+
+def publish_snapshot(
+    source_db: Path,
+    target_db: Path,
+    *,
+    allow_legacy: bool = False,
+    thresholds: Thresholds = DEFAULT_THRESHOLDS,
+) -> PublishResult:
+    """Safely replace the live query DB only after staging passes all acceptance gates.
+
+    Validation failures → return PublishResult(replaced=False) without touching live target.
+    Operational failures (I/O, import) → raise typed PublishError subclass.
+    """
+    source_db = Path(source_db)
+    target_db = Path(target_db)
+
+    # ── Step 1: sidecar fail-closed ──────────────────────────────────────────
+    if target_db.exists():
+        for suffix in ("-wal", "-shm"):
+            sidecar = Path(str(target_db) + suffix)
+            if sidecar.exists():
+                raise ReplaceFailed(
+                    f"Live WAL sidecar detected ({sidecar}); "
+                    "refusing to touch DB while an unexpected writer may be active."
+                )
+
+    # ── Step 2: create staging ───────────────────────────────────────────────
+    target_db.parent.mkdir(parents=True, exist_ok=True)
+    fd, staging_str = tempfile.mkstemp(
+        dir=target_db.parent, suffix=".staging"
+    )
+    staging = Path(staging_str)
+    os.close(fd)
+
+    try:
+        if target_db.exists():
+            # Consistent snapshot via SQLite Online Backup API
+            try:
+                _sqlite_backup(target_db, staging)
+            except Exception as exc:
+                raise BackupFailed(f"SQLite backup failed: {exc}") from exc
+
+        # ── Step 3: read live canonical page count (before import) ───────────
+        live_canonical = _count_canonical_pages(target_db)
+
+        # ── Step 4: import ───────────────────────────────────────────────────
+        try:
+            metrics = import_snapshot(source_db, staging)
+        except LookupError as exc:
+            raise SourceUnreadable(str(exc)) from exc
+        except Exception as exc:
+            raise ImportFailed(str(exc)) from exc
+
+        # ── Step 5: zero-denominator guard ───────────────────────────────────
+        eligible_total: int = metrics["eligible_total"]
+        if eligible_total == 0:
+            return PublishResult(
+                replaced=False,
+                mode="structured",
+                metrics=metrics,
+                failures=[Failure(FailureCode.EMPTY_SOURCE, "eligible_total == 0")],
+            )
+
+        # ── Step 6: mode detection ────────────────────────────────────────────
+        rawhtml_ratio: float = metrics["rawhtml_ratio"]
+        mode = "structured" if rawhtml_ratio >= thresholds.min_rawhtml_ratio else "legacy"
+
+        if mode == "legacy" and not allow_legacy:
+            return PublishResult(
+                replaced=False,
+                mode="legacy",
+                metrics=metrics,
+                failures=[
+                    Failure(
+                        FailureCode.LEGACY_REQUIRES_OVERRIDE,
+                        f"rawhtml_ratio={rawhtml_ratio:.3f} < min_rawhtml_ratio="
+                        f"{thresholds.min_rawhtml_ratio}; pass allow_legacy=True to override",
+                    )
+                ],
+            )
+
+        # ── Step 7: collect all gate failures ────────────────────────────────
+        failures: list[Failure] = []
+
+        # Pagecount gate (all modes, only if live target existed)
+        if live_canonical > 0:
+            staging_canonical = _count_canonical_pages(staging)
+            min_required = thresholds.min_pagecount_ratio * live_canonical
+            if staging_canonical < min_required:
+                failures.append(
+                    Failure(
+                        FailureCode.PAGECOUNT_TOO_LOW,
+                        (
+                            f"staging has {staging_canonical} canonical pages, "
+                            f"need >= {min_required:.1f} "
+                            f"(live={live_canonical}, ratio={thresholds.min_pagecount_ratio})"
+                        ),
+                    )
+                )
+
+        # Structured-mode gates
+        if mode == "structured":
+            warned_ratio = metrics["warned_pages"] / eligible_total
+            if warned_ratio > thresholds.max_warned_ratio:
+                failures.append(
+                    Failure(
+                        FailureCode.WARNED_RATIO_EXCEEDED,
+                        f"warned_ratio={warned_ratio:.3f} > max={thresholds.max_warned_ratio}",
+                    )
+                )
+
+            fallback_ratio = metrics["fallback_count"] / eligible_total
+            if fallback_ratio > thresholds.max_fallback_ratio:
+                failures.append(
+                    Failure(
+                        FailureCode.FALLBACK_RATIO_EXCEEDED,
+                        f"fallback_ratio={fallback_ratio:.3f} > max={thresholds.max_fallback_ratio}",
+                    )
+                )
+
+            # Golden runtime gate
+            failures.extend(_run_golden_gate(staging, thresholds))
+
+        # ── Step 8: decide ───────────────────────────────────────────────────
+        if failures:
+            return PublishResult(
+                replaced=False,
+                mode=mode,
+                metrics=metrics,
+                failures=failures,
+            )
+
+        # All gates passed → atomic replace
+        try:
+            os.replace(staging, target_db)
+        except Exception as exc:
+            raise ReplaceFailed(f"os.replace failed: {exc}") from exc
+
+        # staging is now the live target; don't unlink it in finally
+        staging = Path("/dev/null")  # sentinel so finally unlink is harmless
+        return PublishResult(replaced=True, mode=mode, metrics=metrics, failures=[])
+
+    finally:
+        # Clean up staging unless it was atomically replaced (sentinel trick)
+        if staging != Path("/dev/null") and staging.exists():
+            try:
+                staging.unlink()
+            except OSError:
+                pass
