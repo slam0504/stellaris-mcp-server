@@ -32,6 +32,6 @@ DB 不存在或 schema 不符時 server 啟動即失敗（唯讀，不會建立�
 1. 刪除隔離來源 DB：`rm -f data/_crawl_source.db`
 2. 以 `WEB_SEARCH_MCP_DB=<repo>/data/_crawl_source.db` 啟動的 web-search 呼叫 `crawl_site`
    （`url=https://stellaris.paradoxwikis.com/Stellaris_Wiki`、`delay_seconds=15`、`concurrency=1`、`respect_robots=true`）。
-3. `uv run python scripts/import_from_websearch.py`（過濾快照同步，印出四個 count）。
+3. `uv run python scripts/import_from_websearch.py`（過濾快照同步，經 publish gate 驗證後原子替換，印出 replaced/mode/各項 count 與比率；rejected 時印出 gate 失敗原因並以非零碼結束）。
 
 授權：wiki 內容採 CC BY-SA，本專案僅供本機個人查詢。
