@@ -5,10 +5,10 @@
 
 ## 查詢工具
 
-- `search(query, limit=10)`：FTS5 全文搜尋（trigram，支援中英文子字串），回 url/title/snippet/score。`limit` 範圍 1–50。
-- `get_page(title_or_url)`：URL 完全相符或 title 唯一相符回正文；title 多筆回候選 URL；無命中回 `{"match":"none"}`。
+- `search(query, limit=10)`：FTS5 全文搜尋（trigram，支援中英文子字串），回 url/title/snippet/score/coverage。多字查詢以 OR 比對（缺字頁仍可命中），結果先依 `coverage`（命中的相異 token 數）再依 `score`（bm25）排序，故 `score` 不再是唯一排序依據。`limit` 範圍 1–50。
+- `get_page(title_or_url)`：URL 完全相符或 title 唯一相符回 match/url/title/content/fetched_at/tables/tables_error；`tables` 為結構化表格資料（list，無則為空），`tables_error` 在結構驗證失敗時為 `{code, detail}`、否則為 null。title 多筆回候選 URL；無命中回 `{"match":"none"}`。
 - `list_pages(limit=50, offset=0)`：列出頁面 url/title。
-- `stats()`：page_count、domain、last_crawled_at。
+- `stats()`：page_count、pages_with_structured、domain、last_crawled_at。
 
 ## 註冊到 MCP client
 
