@@ -91,7 +91,8 @@ def test_pick_fresh_crawl_db_raises_if_exists(tmp_path: Path) -> None:
 
 def test_build_crawl_argv_overrides_cli_defaults(tmp_path: Path) -> None:
     argv = rc.build_crawl_argv(tmp_path / "x.db")
-    assert argv[0] == "web-search-crawl"
+    # Module invocation on the current interpreter (no PATH dependency).
+    assert argv[:3] == [rc.sys.executable, "-m", "web_search_mcp.crawl_cli"]
     assert "--db" in argv and str(tmp_path / "x.db") in argv
     # Defaults (max_pages=200/max_depth=3) are too small; must be overridden.
     assert argv[argv.index("--max-pages") + 1] == "2000"

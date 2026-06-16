@@ -108,8 +108,11 @@ def pick_fresh_crawl_db(data_dir: Path, now: datetime | None = None) -> Path:
 
 
 def build_crawl_argv(source_db: Path) -> list[str]:
+    # Invoke the crawl CLI as a module on the *current* interpreter rather than
+    # relying on the `web-search-crawl` console script being on PATH (it only is
+    # when the venv is activated). preflight already asserted importability.
     return [
-        "web-search-crawl",
+        sys.executable, "-m", "web_search_mcp.crawl_cli",
         "--url", CRAWL_URL,
         "--db", str(source_db),
         "--max-pages", str(MAX_PAGES),
