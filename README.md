@@ -29,9 +29,21 @@ DB 不存在或 schema 不符時 server 啟動即失敗（唯讀，不會建立�
 
 ## 刷新資料
 
-1. 刪除隔離來源 DB：`rm -f data/_crawl_source.db`
-2. 以 `WEB_SEARCH_MCP_DB=<repo>/data/_crawl_source.db` 啟動的 web-search 呼叫 `crawl_site`
-   （`url=https://stellaris.paradoxwikis.com/Stellaris_Wiki`、`delay_seconds=15`、`concurrency=1`、`respect_robots=true`）。
-3. `uv run python scripts/import_from_websearch.py`（過濾快照同步，經 publish gate 驗證後原子替換，印出 replaced/mode/各項 count 與比率；rejected 時印出 gate 失敗原因並以非零碼結束）。
+需在同時裝有 `web-search-mcp`（含 raw_html 與 `web-search-crawl` CLI）的環境執行。
+
+一鍵編排：`uv run python scripts/refresh_crawl.py`。流程：
+
+1. 前置版本檢查：斷言所用 web-search 程式碼支援 raw_html，否則早停。
+2. 爬到全新時間戳來源檔（`data/_crawl_source.<timestamp>.db`，不沿用舊檔）；以顯式 `--db`
+   呼叫 `web-search-crawl`（`url=Stellaris_Wiki`、`max_pages=2000`、`max_depth=6`、`delay=15`、
+   `concurrency=1`、`respect_robots`），約 6–8.5 小時。
+3. 早停 raw_html 閘：來源 raw_html 比率過低（< 0.5）→ 判定爬在舊程式碼上，停止並保留來源檔供檢查。
+4. 爬取驗收門檻：eligible 頁數 ≥ 現行 live canonical 的 0.9 倍、raw_html 非空率 ≥ 0.95、
+   Origin 頁原始 HTML 含 `Storm Chasers`；上界（> 1.5 倍）僅警示不阻擋。全過才把來源檔升格為
+   `data/_crawl_source.db`。
+5. 交付 `publish_snapshot`：過 import gate 後原子替換 live DB，印出 replaced/mode/各項 count 與比率。
+
+已有來源 DB 想重跑驗收與發布（不重爬）：`scripts/refresh_crawl.py --skip-crawl <source.db>`。
+僅就現有 `data/_crawl_source.db` 發布：`uv run python scripts/import_from_websearch.py`。
 
 授權：wiki 內容採 CC BY-SA，本專案僅供本機個人查詢。
